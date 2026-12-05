@@ -289,9 +289,7 @@ $$
 ### Percentage Error
 
 $$
-E_{\%} =
-\frac{|L_{program}-L_{asli}|}
-{L_{asli}} \times 100\%
+E_{\%} = \frac{|L_{program}-L_{asli}|}{L_{asli}} \times 100\%
 $$
 
 ### Tabel Evaluasi
