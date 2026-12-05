@@ -1,5 +1,5 @@
 
-# PROYEK 2
+# PROJECT 2
 # Pengukuran Subjek dan Objek dengan Stereo Camera
 
 ## Identitas Mahasiswa
