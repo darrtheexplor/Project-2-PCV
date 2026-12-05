@@ -4,9 +4,8 @@
 
 ## Identitas Mahasiswa
 
-- Nama: [Nama Lengkap]
-- NRP: [NRP]
-- Kelas: [Kelas]
+- Nama: [Dien Fadillah Prihardini]
+- NRP: [5024241051]
 - Mata Kuliah: Pengolahan Citra dan Video
 
 ## 1. Pendahuluan
