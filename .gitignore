@@ -1,7 +1,10 @@
-# Python environment
 .venv/
 __pycache__/
 *.pyc
-
-# VS Code
 .vscode/
+
+# Backup
+calibration/backup*/
+results_backup*/
+src/main_backup.py
+videos/recording_old.mp4

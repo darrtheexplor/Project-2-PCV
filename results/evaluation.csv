@@ -1,0 +1,4 @@
+metric,actual_cm,measured_median_cm,mean_cm,std_cm,absolute_error_cm,percentage_error,valid_frames,total_frames,valid_percentage
+Tinggi Badan,163.0,164.1916,164.0118,4.3943,1.1916,0.731,549,552,99.4565
+Lebar Papan,24.0,24.3745,35.066,35.9511,0.3745,1.5604,323,552,58.5145
+Tinggi Papan,36.0,36.5647,42.8752,28.4202,0.5647,1.5686,467,552,84.6014

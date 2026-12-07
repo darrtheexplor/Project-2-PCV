@@ -1,324 +1,133 @@
-
 import cv2
 import numpy as np
 from pathlib import Path
-import time
 
+LEFT_CAMERA, RIGHT_CAMERA = 1, 2
+WIDTH, HEIGHT, FPS = 640, 480, 30
 
-# ==========================================
-# 1. KONFIGURASI
-# ==========================================
+BASE = Path(__file__).resolve().parent.parent
+OUTPUT = BASE / "videos" / "recording.mp4"
+CALIBRATION = BASE / "calibration" / "calibration_data.npz"
 
-CAMERA_INDEX = 0
-
-FRAME_WIDTH = 1280
-FRAME_HEIGHT = 480
-
-FPS = 30
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-
-OUTPUT_FILE = BASE_DIR / "videos" / "recording.mp4"
-
-WINDOW_NAME = "Stereo Video Recorder"
-
-
-# ==========================================
-# 2. PROGRAM UTAMA
-# ==========================================
 
 def main():
+    OUTPUT.parent.mkdir(exist_ok=True)
 
-    print("=== STEREO VIDEO RECORDER ===")
-
-    print("Camera index:", CAMERA_INDEX)
-
-    print(
-        "Requested resolution:",
-        FRAME_WIDTH,
-        "x",
-        FRAME_HEIGHT
-    )
-
-    print("Requested FPS:", FPS)
-
-    confirm = input(
-        "\nApakah kamera stereo lab sudah terhubung? (y/n): "
-    )
-
-    if confirm.lower() != "y":
-
-        print("Kamera stereo belum digunakan.")
-        print("RECORD VIDEO INITIAL CHECK PASSED")
-
-        return
-
-    if (
-        OUTPUT_FILE.exists()
-        and OUTPUT_FILE.stat().st_size > 0
-    ):
-
-        overwrite = input(
-            "recording.mp4 sudah ada. Timpa video? (y/n): "
-        )
-
-        if overwrite.lower() != "y":
-            print("Perekaman dibatalkan.")
+    if OUTPUT.exists() and OUTPUT.stat().st_size:
+        if input("Timpa video lama? (y/n): ").strip().lower() != "y":
             return
 
-    # ======================================
-    # 3. MEMBUKA KAMERA
-    # ======================================
+    expected = None
 
-    cap = cv2.VideoCapture(CAMERA_INDEX)
+    if CALIBRATION.exists() and CALIBRATION.stat().st_size:
+        with np.load(CALIBRATION) as data:
+            expected = tuple(map(int, data["image_size"]))
 
-    if not cap.isOpened():
+    left_cam = cv2.VideoCapture(LEFT_CAMERA, cv2.CAP_DSHOW)
+    right_cam = cv2.VideoCapture(RIGHT_CAMERA, cv2.CAP_DSHOW)
 
-        print("Kamera tidak dapat dibuka.")
-
-        cap.release()
-
-        return
-
-    cap.set(
-        cv2.CAP_PROP_FRAME_WIDTH,
-        FRAME_WIDTH
-    )
-
-    cap.set(
-        cv2.CAP_PROP_FRAME_HEIGHT,
-        FRAME_HEIGHT
-    )
-
-    cap.set(
-        cv2.CAP_PROP_FPS,
-        FPS
-    )
-
-    actual_fps = cap.get(
-        cv2.CAP_PROP_FPS
-    )
-
-    if not np.isfinite(actual_fps) or actual_fps <= 0:
-        actual_fps = FPS
-
-    writer = None
-
-    recording = False
-
-    frame_count = 0
-
-    start_time = None
-
-    print("\n=== CONTROLS ===")
-
-    print("R   : Mulai merekam")
-    print("Q   : Berhenti dan simpan")
-    print("ESC : Keluar")
-
-    # ======================================
-    # 4. MEMBACA FRAME KAMERA
-    # ======================================
+    writer, count = None, 0
+    size = None
+    window = "Stereo Video Recorder"
 
     try:
+        if not left_cam.isOpened() or not right_cam.isOpened():
+            print("Salah satu kamera tidak terbaca.")
+            return
+
+        for cam in (left_cam, right_cam):
+            cam.set(cv2.CAP_PROP_FRAME_WIDTH, WIDTH)
+            cam.set(cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT)
+            cam.set(cv2.CAP_PROP_FPS, FPS)
+
+        print("R: Mulai merekam | Q / ESC: Berhenti")
+        print("Kedua kamera aktif.")
+
+        cv2.namedWindow(window, cv2.WINDOW_NORMAL)
 
         while True:
-
-            ret, frame = cap.read()
-
-            if not ret:
-
-                print("Frame tidak dapat dibaca.")
-
+            if not left_cam.grab() or not right_cam.grab():
+                print("Gagal mengambil frame.")
                 break
 
-            height, width = frame.shape[:2]
+            ok_l, left = left_cam.retrieve()
+            ok_r, right = right_cam.retrieve()
 
-            if width % 2 != 0:
-
-                print("Lebar frame stereo tidak valid.")
-
+            if not ok_l or not ok_r or left.shape != right.shape:
+                print("Frame tidak valid atau resolusi berbeda.")
                 break
 
-            # Salinan untuk tampilan preview
+            current = left.shape[1::-1]
 
-            preview = frame.copy()
+            if expected is not None and current != expected:
+                print("Resolusi berbeda dari kalibrasi:", current, expected)
+                break
 
-            middle = width // 2
+            combined = np.hstack((left, right))
 
-            # ==============================
-            # 5. VISUALISASI PREVIEW
-            # ==============================
+            if writer is not None:
+                if combined.shape[1::-1] != size:
+                    print("Resolusi berubah saat merekam.")
+                    break
 
-            cv2.line(
-                preview,
-                (middle, 0),
-                (middle, height - 1),
-                (0, 255, 0),
-                2
-            )
+                writer.write(combined)
+                count += 1
 
-            cv2.putText(
-                preview,
-                "LEFT CAMERA",
-                (15, 30),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.7,
-                (0, 255, 0),
-                2
-            )
+            preview = left.copy()
+
+            status = "REC - Stereo" if writer is not None else "Press R to Record"
+            color = (0, 0, 255) if writer is not None else (0, 255, 0)
 
             cv2.putText(
-                preview,
-                "RIGHT CAMERA",
-                (middle + 15, 30),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.7,
-                (0, 255, 0),
-                2
+                preview, status, (15, 30),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2
             )
 
-            # ==============================
-            # 6. PROSES PEREKAMAN
-            # ==============================
+            cv2.imshow(window, preview)
 
-            if recording:
+            key = cv2.waitKey(1) & 255
 
-                writer.write(frame)
+            if key in (ord("q"), 27):
+                break
 
-                frame_count += 1
+            if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
+                break
 
-                elapsed = (
-                    time.perf_counter() - start_time
-                )
-
-                cv2.circle(
-                    preview,
-                    (20, 60),
-                    7,
-                    (0, 0, 255),
-                    -1
-                )
-
-                cv2.putText(
-                    preview,
-                    f"REC {elapsed:.1f}s",
-                    (35, 67),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    (0, 0, 255),
-                    2
-                )
-
-            else:
-
-                cv2.putText(
-                    preview,
-                    "Press R to Record",
-                    (15, 65),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.7,
-                    (0, 255, 255),
-                    2
-                )
-
-            cv2.putText(
-                preview,
-                f"Resolution: {width}x{height}",
-                (15, height - 15),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (0, 255, 255),
-                2
-            )
-
-            cv2.imshow(
-                WINDOW_NAME,
-                preview
-            )
-
-            key = cv2.waitKey(1) & 0xFF
-
-            # ==============================
-            # 7. MULAI MEREKAM
-            # ==============================
-
-            if key == ord("r") and not recording:
-
-                fourcc = cv2.VideoWriter_fourcc(
-                    *"mp4v"
-                )
+            if key == ord("r") and writer is None:
+                size = combined.shape[1::-1]
 
                 writer = cv2.VideoWriter(
-                    str(OUTPUT_FILE),
-                    fourcc,
-                    actual_fps,
-                    (width, height)
+                    str(OUTPUT),
+                    cv2.VideoWriter_fourcc(*"mp4v"),
+                    FPS, size
                 )
 
                 if not writer.isOpened():
-
-                    print("Gagal membuat file video.")
-
+                    print("Gagal membuat video.")
                     break
 
-                recording = True
+                writer.write(combined)
+                count += 1
 
-                start_time = time.perf_counter()
-
-                print("\nRECORDING STARTED")
-
-                print(
-                    "Actual resolution:",
-                    width,
-                    "x",
-                    height
-                )
-
-                print("Video FPS:", actual_fps)
-
-            # ==============================
-            # 8. BERHENTI MEREKAM
-            # ==============================
-
-            elif key in (ord("q"), 27):
-
-                break
+                print("RECORDING STARTED")
+                print("Resolusi stereo:", size)
 
     finally:
-
-        cap.release()
+        left_cam.release()
+        right_cam.release()
 
         if writer is not None:
             writer.release()
 
         cv2.destroyAllWindows()
 
-    # ======================================
-    # 9. HASIL PEREKAMAN
-    # ======================================
-
-    print("\n=== RECORDING RESULT ===")
-
-    if frame_count > 0:
-
-        duration = frame_count / actual_fps
-
-        print("Total frames:", frame_count)
-
-        print(
-            f"Video duration: {duration:.2f} seconds"
-        )
-
-        print("Saved to:", OUTPUT_FILE)
-
+    if count:
         print("RECORDING FINISHED")
-
+        print("Total frames:", count)
+        print("Video:", OUTPUT)
     else:
-
-        print("Belum ada video yang direkam.")
+        print("Belum ada video direkam.")
 
 
 if __name__ == "__main__":
-
     main()

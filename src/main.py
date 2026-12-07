@@ -1,733 +1,528 @@
-
 import cv2
 import numpy as np
 from pathlib import Path
 
-from rectification import StereoRectification
+from rectification import StereoRectification, CALIBRATION_FILE
 from disparity import StereoDisparity
-from measurement import StereoMeasurement
 
+BASE = Path(__file__).resolve().parent.parent
+VIDEO = BASE / "videos" / "recording.mp4"
+RESULTS = BASE / "results"
 
-# ==========================================
-# 1. KONFIGURASI
-# ==========================================
+RETRY_FRAMES = 30
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-
-CALIBRATION_FILE = (
-    BASE_DIR / "calibration" / "calibration_data.npz"
-)
-
-VIDEO_FILE = BASE_DIR / "videos" / "recording.mp4"
-
-OUTPUT_VIDEO = BASE_DIR / "results" / "output_video.mp4"
-
-RESULT_FILE = BASE_DIR / "results" / "measurements.csv"
-
-EPIPOLAR_FILE = BASE_DIR / "results" / "rectification_result.jpg"
-
-WINDOW_NAME = "Stereo Camera Measurement"
-
-POINT_LABELS = [
-    "Head",
-    "Foot",
-    "Object Origin",
-    "Length End",
-    "Width End",
-    "Height End"
+LABELS = [
+    "Puncak kepala",
+    "Bagian bawah kaki",
+    "Tepi kiri papan",
+    "Tepi kanan papan",
+    "Tepi atas papan",
+    "Tepi bawah papan"
 ]
 
 
-# ==========================================
-# 2. MEMISAHKAN VIDEO STEREO
-# ==========================================
-
-def split_stereo_frame(frame):
-
-    height, width = frame.shape[:2]
-
-    if width % 2 != 0:
-        raise ValueError(
-            "Lebar frame stereo harus genap."
+def draw_text(image, text, pos):
+    for color, thick in [
+        ((0, 0, 0), 3),
+        ((255, 255, 255), 1)
+    ]:
+        cv2.putText(
+            image, text, pos,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55, color, thick
         )
 
-    middle = width // 2
-
-    frame_left = frame[:, :middle]
-    frame_right = frame[:, middle:]
-
-    return frame_left, frame_right
-
-
-# ==========================================
-# 3. PEMILIHAN TITIK REFERENSI
-# ==========================================
 
 def select_points(frame):
+    points = []
+    window = "Select Points"
 
-    selected_points = []
+    cv2.namedWindow(window)
 
-    def mouse_callback(event, x, y, flags, param):
+    def click(event, x, y, flags, param):
+        if event == cv2.EVENT_LBUTTONDOWN and len(points) < 6:
+            points.append((x, y))
 
-        if event == cv2.EVENT_LBUTTONDOWN:
-
-            if len(selected_points) < 6:
-
-                selected_points.append((x, y))
-
-                print(
-                    POINT_LABELS[
-                        len(selected_points) - 1
-                    ],
-                    ":",
-                    (x, y)
-                )
-
-    window = "Select Measurement Points"
-
-    cv2.namedWindow(window, cv2.WINDOW_AUTOSIZE)
-
-    cv2.setMouseCallback(
-        window,
-        mouse_callback
-    )
+    cv2.setMouseCallback(window, click)
 
     while True:
-
         preview = frame.copy()
 
-        for i, point in enumerate(selected_points):
+        for i, p in enumerate(points):
+            cv2.circle(preview, p, 4, (0, 0, 255), -1)
 
-            cv2.circle(
-                preview,
-                point,
-                5,
-                (0, 0, 255),
-                -1
+            draw_text(
+                preview, str(i + 1),
+                (p[0] + 5, p[1] - 5)
             )
 
-            cv2.putText(
-                preview,
-                str(i + 1),
-                (point[0] + 8, point[1] - 8),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (0, 255, 0),
-                2
-            )
-
-        if len(selected_points) < 6:
-
-            instruction = (
-                f"Click: "
-                f"{POINT_LABELS[len(selected_points)]}"
-            )
-
-        else:
-
-            instruction = (
-                "ENTER: Continue | R: Reset"
-            )
-
-        cv2.putText(
-            preview,
-            instruction,
-            (10, 30),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
-            (0, 255, 255),
-            2
+        text = (
+            "Click: " + LABELS[len(points)]
+            if len(points) < 6
+            else "ENTER: Start | R: Reset"
         )
 
-        cv2.imshow(window, preview)
+        draw_text(preview, text, (10, 25))
+        draw_text(preview, "N / Q: Skip frame selection", (10, 50))
 
-        key = cv2.waitKey(20) & 0xFF
+        cv2.imshow(window, preview)
+        key = cv2.waitKey(20) & 255
 
         if key == ord("r"):
+            points.clear()
 
-            selected_points.clear()
-
-        elif key in (10, 13):
-
-            if len(selected_points) == 6:
-
-                cv2.destroyWindow(window)
-
-                return np.array(
-                    selected_points,
-                    dtype=np.float32
-                ).reshape(-1, 1, 2)
-
-        elif key in (27, ord("q")):
-
+        elif key in (10, 13) and len(points) == 6:
             cv2.destroyWindow(window)
+            return np.array(points, dtype=np.float32)
 
+        elif key in (ord("n"), ord("q")):
+            cv2.destroyWindow(window)
+            return None
+
+        elif key == 27:
+            cv2.destroyWindow(window)
+            return None
+
+        elif cv2.getWindowProperty(
+            window, cv2.WND_PROP_VISIBLE
+        ) < 1:
             return None
 
 
-# ==========================================
-# 4. PELACAKAN TITIK PADA VIDEO
-# ==========================================
+def track_points(prev, gray, points, valid):
+    ids = np.flatnonzero(valid)
+    updated = points.copy()
+    good = np.zeros(6, dtype=bool)
 
-def track_points(previous_gray, current_gray, points):
+    if len(ids) == 0:
+        return updated, good
 
-    lk_params = dict(
+    old = points[ids].reshape(-1, 1, 2)
 
-        winSize=(21, 21),
-
+    params = dict(
+        winSize=(31, 31),
         maxLevel=3,
-
         criteria=(
             cv2.TERM_CRITERIA_EPS |
             cv2.TERM_CRITERIA_COUNT,
-            30,
-            0.01
+            30, 0.01
         )
     )
 
-    new_points, status, error = (
-        cv2.calcOpticalFlowPyrLK(
-            previous_gray,
-            current_gray,
-            points,
-            None,
-            **lk_params
-        )
+    new, status, _ = cv2.calcOpticalFlowPyrLK(
+        prev, gray, old, None, **params
     )
 
-    if new_points is None or status is None:
-        return None
+    if new is None or status is None:
+        return updated, good
 
-    if not np.all(status == 1):
-        return None
-
-    if not np.all(np.isfinite(new_points)):
-        return None
-
-    # Forward-backward consistency check
-
-    back_points, back_status, _ = (
-        cv2.calcOpticalFlowPyrLK(
-            current_gray,
-            previous_gray,
-            new_points,
-            None,
-            **lk_params
-        )
+    candidates = np.flatnonzero(
+        status.ravel().astype(bool) &
+        np.isfinite(new).all(axis=(1, 2))
     )
 
-    if back_points is None or back_status is None:
-        return None
+    if len(candidates) == 0:
+        return updated, good
 
-    if not np.all(back_status == 1):
-        return None
+    back, back_status, _ = cv2.calcOpticalFlowPyrLK(
+        gray, prev, new[candidates], None, **params
+    )
 
-    fb_error = np.linalg.norm(
-        points.reshape(-1, 2) -
-        back_points.reshape(-1, 2),
+    if back is None or back_status is None:
+        return updated, good
+
+    error = np.linalg.norm(
+        old[candidates].reshape(-1, 2) -
+        back.reshape(-1, 2),
         axis=1
     )
 
-    if not np.all(np.isfinite(fb_error)):
+    h, w = gray.shape
+
+    for k, j in enumerate(candidates):
+        x, y = new[j, 0]
+
+        if (
+            back_status[k, 0]
+            and np.isfinite(error[k])
+            and error[k] <= 2.0
+            and 0 <= x < w
+            and 0 <= y < h
+        ):
+            updated[ids[j]] = (x, y)
+            good[ids[j]] = True
+
+    return updated, good
+
+
+def point_3d(disparity, Q, point, toward):
+    point = np.asarray(point, dtype=float)
+
+    direction = (
+        np.asarray(toward, dtype=float) - point
+    )
+
+    length = np.linalg.norm(direction)
+
+    if length < 1:
         return None
 
-    if np.any(fb_error > 1.5):
+    direction /= length
+    h, w = disparity.shape
+
+    # Ambil disparity sedikit ke dalam objek
+    for offset in (4, 7, 10):
+
+        sample = point + direction * min(
+            offset, length * 0.15
+        )
+
+        x, y = np.rint(sample).astype(int)
+
+        if not (0 <= x < w and 0 <= y < h):
+            continue
+
+        patch = disparity[
+            max(0, y - 2):min(h, y + 3),
+            max(0, x - 2):min(w, x + 3)
+        ]
+
+        values = patch[
+            np.isfinite(patch) & (patch > 0)
+        ]
+
+        if len(values) < 10:
+            continue
+
+        median = np.median(values)
+        tolerance = max(0.75, median * 0.10)
+
+        consistent = values[
+            np.abs(values - median) <= tolerance
+        ]
+
+        if len(consistent) < 0.7 * len(values):
+            continue
+
+        d = float(np.median(consistent))
+
+        # Rekonstruksi koordinat 3D
+        result = Q @ np.array([
+            point[0],
+            point[1],
+            d,
+            1.0
+        ])
+
+        if abs(result[3]) < 1e-9:
+            continue
+
+        xyz = result[:3] / result[3]
+
+        if np.isfinite(xyz).all() and xyz[2] > 0:
+            return xyz
+
+    return None
+
+
+def distance_cm(a, b):
+    if a is None or b is None:
         return None
 
-    height, width = current_gray.shape[:2]
-
-    xy = new_points.reshape(-1, 2)
-
-    if np.any(xy[:, 0] < 0):
-        return None
-
-    if np.any(xy[:, 0] >= width):
-        return None
-
-    if np.any(xy[:, 1] < 0):
-        return None
-
-    if np.any(xy[:, 1] >= height):
-        return None
-
-    return new_points
+    return float(np.linalg.norm(a - b) / 10)
 
 
-# ==========================================
-# 5. FORMAT HASIL PENGUKURAN
-# ==========================================
+def median_depth(points_3d):
+    values = [
+        p[2] / 10
+        for p in points_3d
+        if p is not None
+    ]
 
-def format_value(value):
+    return float(np.median(values)) if values else None
 
-    if value is None:
+
+def fmt(value):
+    if value is None or not np.isfinite(value):
         return "N/A"
 
     return f"{value:.2f} cm"
 
 
-def draw_text(frame, text, position):
+def draw_measurement(image, a, b, value, color):
+    a = tuple(np.rint(a).astype(int))
+    b = tuple(np.rint(b).astype(int))
 
-    cv2.putText(
-        frame,
-        text,
-        position,
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
-        (0, 0, 0),
-        4
+    cv2.line(image, a, b, color, 2)
+    cv2.circle(image, a, 4, color, -1)
+    cv2.circle(image, b, 4, color, -1)
+
+    center = (
+        (a[0] + b[0]) // 2,
+        (a[1] + b[1]) // 2
     )
 
-    cv2.putText(
-        frame,
-        text,
-        position,
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.55,
-        (255, 255, 255),
-        1
-    )
+    draw_text(image, fmt(value), center)
 
-
-# ==========================================
-# 6. PROGRAM UTAMA
-# ==========================================
 
 def main():
-
     print("=== STEREO CAMERA MEASUREMENT ===")
+    print("Object: Clipboard")
+    print("Mode: Full Video Processing")
 
-    # Pemeriksaan file kalibrasi
-
-    if (
-        not CALIBRATION_FILE.exists()
-        or CALIBRATION_FILE.stat().st_size == 0
-    ):
-
-        print("File kalibrasi belum tersedia.")
-        print("Jalankan calibration.py terlebih dahulu.")
-        print("MAIN PROGRAM INITIAL CHECK PASSED")
-
+    if not CALIBRATION_FILE.exists() or not CALIBRATION_FILE.stat().st_size:
+        print("Data kalibrasi belum tersedia.")
         return
 
-    # Pemeriksaan video
-
-    if not VIDEO_FILE.exists():
-
-        print("Video recording.mp4 belum tersedia.")
-        print("MAIN PROGRAM INITIAL CHECK PASSED")
-
+    if not VIDEO.exists() or not VIDEO.stat().st_size:
+        print("Video belum tersedia.")
         return
 
-    try:
+    RESULTS.mkdir(exist_ok=True)
 
-        rectifier = StereoRectification(
-            CALIBRATION_FILE
-        )
+    rect = StereoRectification()
+    stereo = StereoDisparity()
 
-    except (OSError, ValueError, KeyError, EOFError) as e:
-
-        print("Data kalibrasi belum valid:", e)
-
-        return
-
-    stereo = StereoDisparity(
-        num_disparities=128,
-        block_size=5
-    )
-
-    measurement = StereoMeasurement()
-
-    focal_length = float(rectifier.P1[0, 0])
-
-    baseline = rectifier.baseline
-
-    print("Focal length:", focal_length, "px")
-    print("Baseline:", baseline, "mm")
-
-    # ======================================
-    # 7. MEMBACA VIDEO
-    # ======================================
-
-    cap = cv2.VideoCapture(str(VIDEO_FILE))
-
-    if not cap.isOpened():
-
-        print("Video tidak dapat dibuka.")
-
-        cap.release()
-
-        return
-
-    fps = cap.get(cv2.CAP_PROP_FPS)
-
-    if not np.isfinite(fps) or fps <= 0:
-        fps = 30.0
-
-    print("Video FPS:", fps)
+    cap = cv2.VideoCapture(str(VIDEO))
 
     writer = None
+    prev = None
+    rows = []
 
-    previous_gray = None
+    points = np.zeros((6, 2), dtype=np.float32)
+    valid = np.zeros(6, dtype=bool)
 
-    tracked_points = None
-
-    frame_number = 0
-
-    results = []
+    frame_no = 0
+    next_select = 1
+    total = 0
+    stopped = False
+    fps = 30
 
     try:
+        if not cap.isOpened():
+            print("Video gagal dibuka.")
+            return
+
+        fps = cap.get(cv2.CAP_PROP_FPS)
+
+        if not np.isfinite(fps) or fps <= 0:
+            fps = 30
+
+        total = int(
+            cap.get(cv2.CAP_PROP_FRAME_COUNT)
+        )
+
+        print("Total video frames:", total)
+        print("FPS:", fps)
+        print("Durasi video:", round(total / fps, 2), "detik")
+        print("R: Pilih ulang titik")
+        print("N / Q: Lewati pemilihan titik")
+        print("ESC pada video utama: Hentikan program")
 
         while True:
+            ok, frame = cap.read()
 
-            ret, frame = cap.read()
-
-            if not ret:
+            # Berhenti ketika video selesai
+            if not ok:
                 break
 
-            frame_number += 1
+            frame_no += 1
 
-            # ==============================
-            # 8. SPLIT DAN RECTIFICATION
-            # ==============================
-
-            frame_left, frame_right = (
-                split_stereo_frame(frame)
-            )
-
-            rect_left, rect_right = (
-                rectifier.rectify(
-                    frame_left,
-                    frame_right
-                )
-            )
-
-            current_gray = cv2.cvtColor(
-                rect_left,
-                cv2.COLOR_BGR2GRAY
-            )
-
-            # Simpan visualisasi rectification
-
-            if frame_number == 1:
-
-                epipolar = (
-                    rectifier.draw_epipolar_lines(
-                        rect_left,
-                        rect_right
-                    )
+            if frame.shape[1] % 2:
+                raise ValueError(
+                    "Lebar video stereo tidak valid."
                 )
 
-                cv2.imwrite(
-                    str(EPIPOLAR_FILE),
-                    epipolar
-                )
+            # Pisahkan kamera kiri dan kanan
+            left, right = np.hsplit(frame, 2)
 
-            # ==============================
-            # 9. DISPARITY DAN DEPTH
-            # ==============================
+            # Stereo rectification
+            left, right = rect.rectify(left, right)
 
+            gray = cv2.cvtColor(
+                left, cv2.COLOR_BGR2GRAY
+            )
+
+            # Hitung disparity
             disparity = stereo.compute_disparity(
-                rect_left,
-                rect_right
+                left, right
             )
 
-            disparity_color = (
-                stereo.visualize_disparity(
-                    disparity
-                )
-            )
-
-            depth = stereo.compute_depth(
-                disparity,
-                focal_length,
-                baseline
-            )
-
-            points_3d = stereo.compute_3d(
-                disparity,
-                rectifier.Q
-            )
-
-            # ==============================
-            # 10. PILIH / LACAK TITIK
-            # ==============================
-
-            if (
-                tracked_points is not None
-                and previous_gray is not None
-            ):
-
-                tracked_points = track_points(
-                    previous_gray,
-                    current_gray,
-                    tracked_points
+            # Tracking titik secara independen
+            if prev is not None and valid.any():
+                points, valid = track_points(
+                    prev, gray, points, valid
                 )
 
-                if tracked_points is None:
+            # Pemilihan ulang tidak menghentikan video
+            if not valid.all() and frame_no >= next_select:
 
-                    print(
-                        "Tracking lost. "
-                        "Select points again."
+                selected = select_points(left)
+
+                if selected is not None:
+                    points = selected
+                    valid[:] = True
+
+                next_select = frame_no + RETRY_FRAMES
+
+            pairs = [
+                (0, 1),
+                (2, 3),
+                (4, 5)
+            ]
+
+            xyz = [None] * 6
+
+            for a, b in pairs:
+
+                if valid[a] and valid[b]:
+
+                    xyz[a] = point_3d(
+                        disparity,
+                        rect.Q,
+                        points[a],
+                        points[b]
                     )
 
-            if tracked_points is None:
+                    xyz[b] = point_3d(
+                        disparity,
+                        rect.Q,
+                        points[b],
+                        points[a]
+                    )
 
-                tracked_points = select_points(
-                    rect_left
-                )
-
-                if tracked_points is None:
-                    break
-
-            points = np.rint(
-                tracked_points.reshape(-1, 2)
-            ).astype(int)
-
-            (
-                head,
-                foot,
-                origin,
-                length_end,
-                width_end,
-                height_end
-            ) = [tuple(p) for p in points]
-
-            # ==============================
-            # 11. PENGUKURAN SUBJEK
-            # ==============================
-
-            subject_height = (
-                measurement.measure_subject(
-                    points_3d,
-                    head,
-                    foot
-                )
+            # Pengukuran tinggi badan
+            subject_height = distance_cm(
+                xyz[0], xyz[1]
             )
 
-            # Jarak subjek menggunakan median
-            # kedalaman titik kepala dan kaki
+            # Pengukuran lebar papan
+            board_width = distance_cm(
+                xyz[2], xyz[3]
+            )
 
-            subject_depths = [
+            # Pengukuran tinggi papan
+            board_height = distance_cm(
+                xyz[4], xyz[5]
+            )
 
-                measurement.depth_cm(
-                    points_3d,
-                    head
-                ),
+            # Kedalaman subjek dan objek
+            subject_z = median_depth(xyz[:2])
+            board_z = median_depth(xyz[2:])
 
-                measurement.depth_cm(
-                    points_3d,
-                    foot
-                )
+            display = left.copy()
+
+            measures = [
+                (0, 1, subject_height, (0, 255, 0)),
+                (2, 3, board_width, (0, 165, 255)),
+                (4, 5, board_height, (255, 255, 0))
             ]
 
-            valid_depths = [
-                value for value in subject_depths
-                if value is not None
+            for a, b, value, color in measures:
+
+                if valid[a] and valid[b]:
+
+                    draw_measurement(
+                        display,
+                        points[a],
+                        points[b],
+                        value,
+                        color
+                    )
+
+            progress = (
+                frame_no / total * 100
+                if total > 0 else 0
+            )
+
+            texts = [
+                "Body Height: " + fmt(subject_height),
+                "Board Width: " + fmt(board_width),
+                "Board Height: " + fmt(board_height),
+                "Subject Z: " + fmt(subject_z),
+                "Board Z: " + fmt(board_z),
+                f"Frame: {frame_no}/{total}",
+                f"Tracking: {valid.sum()}/6",
+                f"Progress: {progress:.1f}%"
             ]
 
-            subject_distance = (
-
-                float(np.median(valid_depths))
-
-                if valid_depths
-
-                else None
-            )
-
-            # ==============================
-            # 12. PENGUKURAN OBJEK
-            # ==============================
-
-            dimensions = (
-                measurement.measure_object(
-                    points_3d,
-                    origin,
-                    length_end,
-                    width_end,
-                    height_end
+            for i, text in enumerate(texts):
+                draw_text(
+                    display, text,
+                    (10, 25 + i * 25)
                 )
-            )
 
-            object_distance = (
-                measurement.depth_cm(
-                    points_3d,
-                    origin
-                )
-            )
-
-            # ==============================
-            # 13. VISUALISASI PENGUKURAN
-            # ==============================
-
-            display = rect_left.copy()
-
-            measurement.draw_measurement(
-                display,
-                head,
-                foot,
-                subject_height,
-                "Height",
-                (0, 255, 0)
-            )
-
-            measurement.draw_measurement(
-                display,
-                origin,
-                length_end,
-                dimensions["length_cm"],
-                "Length",
-                (255, 150, 0)
-            )
-
-            measurement.draw_measurement(
-                display,
-                origin,
-                width_end,
-                dimensions["width_cm"],
-                "Width",
-                (0, 165, 255)
-            )
-
-            measurement.draw_measurement(
-                display,
-                origin,
-                height_end,
-                dimensions["height_cm"],
-                "Obj Height",
-                (255, 0, 255)
-            )
-
-            draw_text(
-                display,
-                "Subject Z: " +
-                format_value(subject_distance),
-                (10, 25)
-            )
-
-            draw_text(
-                display,
-                "Object Z: " +
-                format_value(object_distance),
-                (10, 50)
-            )
-
-            draw_text(
-                display,
-                f"Frame: {frame_number}",
-                (10, 75)
-            )
-
-            draw_text(
-                disparity_color,
-                "Disparity Map",
-                (10, 25)
-            )
-
-            combined = np.hstack(
-                (display, disparity_color)
-            )
-
-            # ==============================
-            # 14. MENYIMPAN OUTPUT VIDEO
-            # ==============================
-
+            # Membuat file video output
             if writer is None:
 
-                height, width = combined.shape[:2]
-
-                fourcc = cv2.VideoWriter_fourcc(
-                    *"mp4v"
-                )
-
                 writer = cv2.VideoWriter(
-                    str(OUTPUT_VIDEO),
-                    fourcc,
+                    str(RESULTS / "output_video.mp4"),
+                    cv2.VideoWriter_fourcc(*"mp4v"),
                     fps,
-                    (width, height)
+                    display.shape[1::-1]
                 )
 
                 if not writer.isOpened():
-
                     raise RuntimeError(
-                        "Output video tidak dapat dibuat."
+                        "Gagal membuat video output."
                     )
 
-            writer.write(combined)
-
-            # ==============================
-            # 15. MENYIMPAN DATA PENGUKURAN
-            # ==============================
-
-            values = [
-
-                frame_number,
-
-                (frame_number - 1) / fps,
-
-                subject_height,
-
-                subject_distance,
-
-                dimensions["length_cm"],
-
-                dimensions["width_cm"],
-
-                dimensions["height_cm"],
-
-                object_distance
-            ]
-
-            results.append([
-
-                np.nan if value is None else value
-
-                for value in values
-
-            ])
-
-            previous_gray = current_gray.copy()
-
-            # ==============================
-            # 16. MENAMPILKAN VIDEO
-            # ==============================
-
-            preview = combined
-
-            scale = min(
-                1.0,
-                1400 / combined.shape[1]
-            )
-
-            if scale < 1.0:
-
-                preview = cv2.resize(
-                    combined,
-                    None,
-                    fx=scale,
-                    fy=scale
+                cv2.imwrite(
+                    str(RESULTS / "rectification_result.jpg"),
+                    rect.draw_epipolar_lines(left, right)
                 )
 
+            # Semua frame tetap disimpan,
+            # termasuk frame dengan pengukuran N/A
+            writer.write(display)
+
+            # Simpan data pengukuran
+            values = [
+                frame_no,
+                (frame_no - 1) / fps,
+                subject_height,
+                board_height,
+                board_width,
+                subject_z,
+                board_z
+            ]
+
+            rows.append([
+                np.nan if v is None else v
+                for v in values
+            ])
+
+            prev = gray
+
             cv2.imshow(
-                WINDOW_NAME,
-                preview
+                "Stereo Measurement",
+                display
             )
 
-            key = cv2.waitKey(
-                max(1, int(1000 / fps))
-            ) & 0xFF
+            key = cv2.waitKey(1) & 255
 
-            # Q atau ESC untuk berhenti
+            # Q tidak menghentikan pemrosesan
+            if key == ord("q"):
+                print("Video masih diproses.")
 
-            if key in (ord("q"), 27):
+            # Pilih ulang titik secara manual
+            elif key == ord("r"):
+                valid[:] = False
+                next_select = frame_no + 1
+
+            # Berhenti hanya jika benar-benar diperlukan
+            elif key == 27:
+                stopped = True
                 break
 
-            # R untuk memilih ulang titik
-
-            if key == ord("r"):
-                tracked_points = None
+            # Progres pada terminal
+            if frame_no % 30 == 0:
+                print(
+                    f"Processing: {frame_no}/{total} "
+                    f"({progress:.1f}%)"
+                )
 
     finally:
-
         cap.release()
 
         if writer is not None:
@@ -735,55 +530,66 @@ def main():
 
         cv2.destroyAllWindows()
 
-        # ==================================
-        # 17. EXPORT CSV
-        # ==================================
+        if rows:
 
-        if results:
-
-            header = (
-                "frame,time_seconds,"
-                "subject_height_cm,"
-                "subject_distance_cm,"
-                "object_length_cm,"
-                "object_width_cm,"
-                "object_height_cm,"
-                "object_distance_cm"
-            )
+            data = np.array(rows, dtype=float)
 
             np.savetxt(
-                RESULT_FILE,
-                np.asarray(results),
+                RESULTS / "measurements.csv",
+                data,
                 delimiter=",",
-                header=header,
+                header=(
+                    "frame,time_seconds,"
+                    "subject_height_cm,"
+                    "object_height_cm,"
+                    "object_width_cm,"
+                    "subject_distance_cm,"
+                    "object_distance_cm"
+                ),
                 comments="",
                 fmt="%.4f"
             )
 
-            print("\n=== OUTPUT FILES ===")
+            print("\n=== MEASUREMENT FINISHED ===")
 
-            print("Video:", OUTPUT_VIDEO)
-
-            print("Measurement CSV:", RESULT_FILE)
-
-            print("Rectification:", EPIPOLAR_FILE)
+            print("Total original frames:", total)
+            print("Total processed frames:", len(rows))
 
             print(
-                "Processed frames:",
-                len(results)
+                "Valid body height:",
+                np.isfinite(data[:, 2]).sum()
             )
 
-            print("OUTPUT SAVED")
+            print(
+                "Valid board width:",
+                np.isfinite(data[:, 4]).sum()
+            )
+
+            print(
+                "Valid board height:",
+                np.isfinite(data[:, 3]).sum()
+            )
+
+            print(
+                "Output duration:",
+                round(len(rows) / fps, 2),
+                "seconds"
+            )
+
+            if stopped:
+                print("Video dihentikan secara manual.")
+
+            elif total > 0 and len(rows) == total:
+                print("FULL VIDEO PROCESSING SUCCESS")
+
+            elif total > 0:
+                print("PERINGATAN: Tidak semua frame diproses.")
+
+            print("Hasil tersimpan di folder results.")
 
         else:
+            print("Belum ada pengukuran tersimpan.")
 
-            print("Belum ada frame yang diproses.")
-
-
-# ==========================================
-# 18. MENJALANKAN PROGRAM
-# ==========================================
 
 if __name__ == "__main__":
-
     main()
