@@ -1,4 +1,4 @@
-# PROYEK 2 – PENGOLAHAN CITRA DAN VIDEO
+# PROJECT 2 – PENGOLAHAN CITRA DAN VIDEO
 ## Pengukuran Subjek dan Objek dengan Stereo Camera
 
 ## 1. Deskripsi Proyek
