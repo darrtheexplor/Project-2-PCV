@@ -1,6 +1,8 @@
 # PROJECT 2 – PENGOLAHAN CITRA DAN VIDEO
 ## Pengukuran Subjek dan Objek dengan Stereo Camera
 
+https://drive.google.com/drive/folders/1s8yFnpzktccyAxmV8BwsKd9pSLaUbOwJ?usp=sharing
+
 ## 1. Deskripsi Proyek
 
 Proyek ini bertujuan untuk melakukan pengukuran dimensi
